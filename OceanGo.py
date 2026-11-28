@@ -888,7 +888,8 @@ class GoGame:
                     g["dead"] = True
 
         # Pass 2: Enclosed regions bounded strictly by live opponent chains where total interior
-        # eye-space cannot possibly form 2 eyes (<= 1 empty point inside opponent wall)
+        # eye-space cannot possibly form 2 eyes (<= 1 empty point inside opponent wall, or a
+        # locally trapped pocket separated by 1-wide opponent-wall choke points).
         for target_col in (1, 2):
             opp = 3 - target_col
             seen_reg = [False] * n_pts
@@ -905,9 +906,12 @@ class GoGame:
                 target_gids = set()
                 touches_live_opp_strong = False
                 reg_size = 0
+                reg_pts = set()
+                border_opp_gids = set()
                 while q:
                     cur = q.pop()
                     reg_size += 1
+                    reg_pts.add(cur)
                     cv = int(board_flat[cur])
                     if cv == 0:
                         empty_cnt += 1
@@ -921,7 +925,9 @@ class GoGame:
                     for nb in neighbors[cur]:
                         nb_col = int(board_flat[nb])
                         if nb_col == opp and not groups[point_to_gid[nb]]["dead"]:
-                            opp_g = groups[point_to_gid[nb]]
+                            opp_gid = point_to_gid[nb]
+                            border_opp_gids.add(opp_gid)
+                            opp_g = groups[opp_gid]
                             if len(opp_g["libs"]) >= 2 or len(opp_g["stones"]) >= 4:
                                 touches_live_opp_strong = True
                         elif not seen_reg[nb]:
@@ -931,6 +937,83 @@ class GoGame:
                 if target_gids and touches_live_opp_strong and empty_cnt <= 1 and reg_size <= max(8, b_size):
                     for tg in target_gids:
                         groups[tg]["dead"] = True
+                elif (
+                    target_gids
+                    and border_opp_gids
+                    and all(len(groups[og]["libs"]) >= 2 for og in border_opp_gids)
+                    and any(len(groups[og]["libs"]) >= 3 or len(groups[og]["stones"]) >= 4 for og in border_opp_gids)
+                ):
+                    # Identify 1-wide opponent-wall choke points inside reg_pts
+                    choke_pts = set()
+                    for p in reg_pts:
+                        if int(board_flat[p]) != 0:
+                            continue
+                        touches_live_target = False
+                        touches_live_opp = False
+                        reg_nbs = 0
+                        for nb in neighbors[p]:
+                            if nb in reg_pts:
+                                reg_nbs += 1
+                            nb_col = int(board_flat[nb])
+                            if nb_col == target_col and not groups[point_to_gid[nb]]["dead"]:
+                                touches_live_target = True
+                            elif nb_col == opp and not groups[point_to_gid[nb]]["dead"]:
+                                touches_live_opp = True
+                        if not touches_live_target and touches_live_opp and reg_nbs <= 2:
+                            choke_pts.add(p)
+
+                    visited_tgs = set()
+                    for tg in target_gids:
+                        if tg in visited_tgs or groups[tg]["dead"]:
+                            continue
+                        pocket = set()
+                        pq = []
+                        for s_idx in groups[tg]["stones"]:
+                            if s_idx in reg_pts and s_idx not in pocket:
+                                pocket.add(s_idx)
+                                pq.append(s_idx)
+                        while pq:
+                            cur = pq.pop()
+                            for nb in neighbors[cur]:
+                                if nb in reg_pts and nb not in choke_pts and nb not in pocket:
+                                    pocket.add(nb)
+                                    pq.append(nb)
+
+                        pocket_gids = set()
+                        pocket_empty = set()
+                        for p in pocket:
+                            pv = int(board_flat[p])
+                            if pv == target_col:
+                                ptg = point_to_gid[p]
+                                if not groups[ptg]["dead"]:
+                                    pocket_gids.add(ptg)
+                            else:
+                                # Empty point or dead opponent stone
+                                pocket_empty.add(p)
+                        visited_tgs.update(pocket_gids)
+
+                        # Count connected components of empty space within the pocket
+                        num_empty_comps = 0
+                        seen_e = set()
+                        for ep in pocket_empty:
+                            if ep in seen_e:
+                                continue
+                            num_empty_comps += 1
+                            eq = [ep]
+                            seen_e.add(ep)
+                            while eq:
+                                ecur = eq.pop()
+                                for nb in neighbors[ecur]:
+                                    if nb in pocket_empty and nb not in seen_e:
+                                        seen_e.add(nb)
+                                        eq.append(nb)
+
+                        if num_empty_comps <= 1 and (
+                            (len(pocket_empty) <= 2 and len(pocket) <= max(8, b_size))
+                            or len(pocket) <= 4
+                        ):
+                            for ptg in pocket_gids:
+                                groups[ptg]["dead"] = True
 
         dead_coords = set()
         for g in groups:
@@ -3042,16 +3125,22 @@ def run_interactive_game(net: nn.Module, human_color: str = "black", play_symmet
     # Adapt grid size cleanly so 19x19 fits comfortably on standard 1080p laptop screens
     disp_info = pygame.display.Info()
     max_board_px = max(420, disp_info.current_h - 220) if disp_info.current_h > 0 else 820
-    grid_px = min(GRID_SIZE, max(26, max_board_px // (board_size + 1)))
+    grid_px = min(GRID_SIZE, max(24, max_board_px // (board_size + 2)))
+    board_margin = max(32, int(grid_px * 1.25))
 
-    board_pixel_w = (board_size + 1) * grid_px
-    board_pixel_h = (board_size + 1) * grid_px
+    board_pixel_w = (board_size - 1) * grid_px + 2 * board_margin
+    board_pixel_h = (board_size - 1) * grid_px + 2 * board_margin
     panel_height = 140
 
-    window_width = max(board_pixel_w, 500)
+    window_width = max(board_pixel_w, 580)
     window_height = board_pixel_h + panel_height
     offset_x = (window_width - board_pixel_w) // 2
     offset_y = 0
+
+    GO_COL_LETTERS = "ABCDEFGHJKLMNOPQRST"
+
+    def board_to_px(r: int, c: int) -> tuple[int, int]:
+        return (offset_x + board_margin + c * grid_px, offset_y + board_margin + r * grid_px)
 
     screen = pygame.display.set_mode((window_width, window_height))
     pygame.display.set_caption(f"OceanGo V2 ({board_size}x{board_size} GlobalPool ResNet | {play_symmetries}x Sym)")
@@ -3060,6 +3149,7 @@ def run_interactive_game(net: nn.Module, human_color: str = "black", play_symmet
     font_body = pygame.font.Font(None, 21)
     font_small = pygame.font.Font(None, 18)
     font_btn = pygame.font.Font(None, 18)
+    font_coord = pygame.font.Font(None, max(15, min(20, grid_px // 2)))
 
     human_player = 2 if str(human_color).lower() in ("white", "w", "2") else 1
     ai_player = 3 - human_player
@@ -3171,11 +3261,10 @@ def run_interactive_game(net: nn.Module, human_color: str = "black", play_symmet
         pygame.draw.rect(screen, (220, 179, 92), (offset_x, offset_y, board_pixel_w, board_pixel_h))
         pygame.draw.rect(screen, (160, 120, 50), (offset_x, offset_y, board_pixel_w, board_pixel_h), 2)
 
-        for i in range(1, board_size + 1):
-            gx = offset_x + i * grid_px
-            gy = offset_y + i * grid_px
-            pygame.draw.line(screen, (0, 0, 0), (gx, offset_y + grid_px), (gx, offset_y + board_pixel_h - grid_px), 2)
-            pygame.draw.line(screen, (0, 0, 0), (offset_x + grid_px, gy), (offset_x + board_pixel_w - grid_px, gy), 2)
+        for i in range(board_size):
+            gx, gy = board_to_px(i, i)
+            pygame.draw.line(screen, (0, 0, 0), (gx, offset_y + board_margin), (gx, offset_y + board_pixel_h - board_margin), 2)
+            pygame.draw.line(screen, (0, 0, 0), (offset_x + board_margin, gy), (offset_x + board_pixel_w - board_margin, gy), 2)
 
         if board_size == 19:
             star_points = [(3, 3), (3, 9), (3, 15), (9, 3), (9, 9), (9, 15), (15, 3), (15, 9), (15, 15)]
@@ -3186,9 +3275,27 @@ def run_interactive_game(net: nn.Module, human_color: str = "black", play_symmet
         else:
             star_points = []
         for sx, sy in star_points:
-            px = offset_x + (sy + 1) * grid_px
-            py = offset_y + (sx + 1) * grid_px
+            px, py = board_to_px(sx, sy)
             pygame.draw.circle(screen, (0, 0, 0), (px, py), 4)
+
+        radius = max(8, grid_px // 2 - 3)
+        coord_color = (68, 46, 18)
+        top_coord_y = offset_y + max(8, (board_margin - radius) // 2)
+        bot_coord_y = offset_y + board_pixel_h - max(8, (board_margin - radius) // 2)
+        left_coord_x = offset_x + max(10, (board_margin - radius) // 2)
+        right_coord_x = offset_x + board_pixel_w - max(10, (board_margin - radius) // 2)
+        for idx in range(board_size):
+            col_lbl = GO_COL_LETTERS[idx] if idx < len(GO_COL_LETTERS) else str(idx + 1)
+            col_surf = font_coord.render(col_lbl, True, coord_color)
+            cx_lbl, _ = board_to_px(0, idx)
+            screen.blit(col_surf, col_surf.get_rect(center=(cx_lbl, top_coord_y)))
+            screen.blit(col_surf, col_surf.get_rect(center=(cx_lbl, bot_coord_y)))
+
+            row_lbl = str(board_size - idx)
+            row_surf = font_coord.render(row_lbl, True, coord_color)
+            _, cy_lbl = board_to_px(idx, 0)
+            screen.blit(row_surf, row_surf.get_rect(center=(left_coord_x, cy_lbl)))
+            screen.blit(row_surf, row_surf.get_rect(center=(right_coord_x, cy_lbl)))
 
         # Optional Live Auxiliary Ownership Head Overlay (toggle with 'O')
         if show_ownership and ownership_probs_black is not None and not game_over:
@@ -3198,20 +3305,17 @@ def run_interactive_game(net: nn.Module, human_color: str = "black", play_symmet
                     strength = abs(pb - 0.5) * 2.0
                     if strength > 0.18:
                         sz = max(4, int(grid_px * 0.28 * strength))
-                        cx = offset_x + (c + 1) * grid_px
-                        cy = offset_y + (r + 1) * grid_px
+                        cx, cy = board_to_px(r, c)
                         col = (15, 15, 15) if pb > 0.5 else (250, 250, 250)
                         pygame.draw.rect(screen, col, pygame.Rect(cx - sz // 2, cy - sz // 2, sz, sz))
 
         # 2. Stones
-        radius = max(8, grid_px // 2 - 3)
         for x in range(board_size):
             for y in range(board_size):
                 cell = game.board[x, y]
                 if cell == 0:
                     continue
-                cx = offset_x + (y + 1) * grid_px
-                cy = offset_y + (x + 1) * grid_px
+                cx, cy = board_to_px(x, y)
                 is_dead = game_over and score_info and ((x, y) in score_info["dead_stones"])
 
                 if is_dead:
@@ -3235,35 +3339,30 @@ def run_interactive_game(net: nn.Module, human_color: str = "black", play_symmet
             sq_size = max(6, min(10, grid_px // 3))
             half_sq = sq_size // 2
             for r, c in score_info["b_alive_stones"]:
-                cx = offset_x + (c + 1) * grid_px
-                cy = offset_y + (r + 1) * grid_px
+                cx, cy = board_to_px(r, c)
                 sq_rect = pygame.Rect(cx - half_sq, cy - half_sq, sq_size, sq_size)
                 pygame.draw.rect(screen, (15, 15, 15), sq_rect)
                 pygame.draw.rect(screen, (240, 240, 240), sq_rect, 1)
             for r, c in score_info["b_terr_points"]:
-                cx = offset_x + (c + 1) * grid_px
-                cy = offset_y + (r + 1) * grid_px
+                cx, cy = board_to_px(r, c)
                 sq_rect = pygame.Rect(cx - half_sq, cy - half_sq, sq_size, sq_size)
                 pygame.draw.rect(screen, (15, 15, 15), sq_rect)
                 if (r, c) in score_info["dead_stones"]:
                     pygame.draw.rect(screen, (240, 240, 240), sq_rect, 1)
             for r, c in score_info["w_alive_stones"]:
-                cx = offset_x + (c + 1) * grid_px
-                cy = offset_y + (r + 1) * grid_px
+                cx, cy = board_to_px(r, c)
                 sq_rect = pygame.Rect(cx - half_sq, cy - half_sq, sq_size, sq_size)
                 pygame.draw.rect(screen, (250, 250, 250), sq_rect)
                 pygame.draw.rect(screen, (15, 15, 15), sq_rect, 1)
             for r, c in score_info["w_terr_points"]:
-                cx = offset_x + (c + 1) * grid_px
-                cy = offset_y + (r + 1) * grid_px
+                cx, cy = board_to_px(r, c)
                 sq_rect = pygame.Rect(cx - half_sq, cy - half_sq, sq_size, sq_size)
                 pygame.draw.rect(screen, (250, 250, 250), sq_rect)
                 pygame.draw.rect(screen, (15, 15, 15), sq_rect, 1)
 
         if not game_over and last_move and last_move != (-1, -1):
             lx, ly = last_move
-            cx = offset_x + (ly + 1) * grid_px
-            cy = offset_y + (lx + 1) * grid_px
+            cx, cy = board_to_px(lx, ly)
             pygame.draw.circle(screen, (239, 68, 68), (cx, cy), max(3, radius // 4))
 
         # 4. Control Panel
@@ -3315,6 +3414,12 @@ def run_interactive_game(net: nn.Module, human_color: str = "black", play_symmet
                 True,
                 (251, 191, 36),
             )
+            if (ind_cx + 14 + turn_txt.get_width() + 12) > (window_width - counts_txt.get_width() - 16):
+                counts_txt = font_small.render(
+                    f"B {score_info['b_score']:.1f} | W {score_info['w_score']:.1f} (Komi 7.5)",
+                    True,
+                    (251, 191, 36),
+                )
         else:
             b_count = int(np.count_nonzero(game.board == 1))
             w_count = int(np.count_nonzero(game.board == 2))
@@ -3470,11 +3575,10 @@ def run_interactive_game(net: nn.Module, human_color: str = "black", play_symmet
                         elif btn_resign_rect.collidepoint((mx, my)):
                             reset_game(swap_sides=True)
                         elif my < board_pixel_h:
-                            grid_x = round((my - offset_y) / grid_px - 1)
-                            grid_y = round((mx - offset_x) / grid_px - 1)
+                            grid_x = round((my - offset_y - board_margin) / grid_px)
+                            grid_y = round((mx - offset_x - board_margin) / grid_px)
                             if 0 <= grid_x < board_size and 0 <= grid_y < board_size:
-                                cx = offset_x + (grid_y + 1) * grid_px
-                                cy = offset_y + (grid_x + 1) * grid_px
+                                cx, cy = board_to_px(grid_x, grid_y)
                                 if (mx - cx) ** 2 + (my - cy) ** 2 <= (grid_px * 0.45) ** 2:
                                     if game.board[grid_x, grid_y] != 0:
                                         color, grp = game.get_group(grid_x, grid_y)
@@ -3510,11 +3614,10 @@ def run_interactive_game(net: nn.Module, human_color: str = "black", play_symmet
                         logging.info(f"Interactive Game: Human ({h_col_str}) resigned.")
                         msg_str = "You resigned. AI wins!"
                     elif my < board_pixel_h and game.current_player == human_player:
-                        grid_x = round((my - offset_y) / grid_px - 1)
-                        grid_y = round((mx - offset_x) / grid_px - 1)
+                        grid_x = round((my - offset_y - board_margin) / grid_px)
+                        grid_y = round((mx - offset_x - board_margin) / grid_px)
                         if 0 <= grid_x < board_size and 0 <= grid_y < board_size:
-                            cx = offset_x + (grid_y + 1) * grid_px
-                            cy = offset_y + (grid_x + 1) * grid_px
+                            cx, cy = board_to_px(grid_x, grid_y)
                             if (mx - cx) ** 2 + (my - cy) ** 2 <= (grid_px * 0.45) ** 2:
                                 if game.is_valid_move(grid_x, grid_y):
                                     game.make_move(grid_x, grid_y, check_valid=False)
